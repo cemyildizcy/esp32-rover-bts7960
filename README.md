@@ -73,3 +73,27 @@ pio run -t upload
 1. `ESPAsyncWebServer` ve `AsyncTCP` kütüphanelerini kurun.
 2. Kart olarak **ESP32 Dev Module** seçin.
 3. `src/main.cpp` dosyasını açıp flaşlayın.
+
+## UART GNSS + harici pusula seri firmware'i
+
+`arduino_ide/esp32_rover_serial_sensors/` ayrı bir Arduino IDE sketch'idir; yukarıdaki
+Wi-Fi/web firmware'i (`src/main.cpp`) ve flash yedeği değiştirilmemiştir. Seri sketch
+motor komutları için 115200 baud, 20 Hz JSON telemetri ve 500 ms motor watchdog kullanır.
+
+Bu sketch, UART2 üzerinden NMEA 0183 GGA/RMC cümleleri bekler: modül TX → ESP32 GPIO16
+(RX), modül RX ← ESP32 GPIO17 (TX, isteğe bağlı; yalnızca dinlemek için gerekmiyor), ortak
+GND. GNSS UART varsayılanı 9600 baud'dur ([u-blox NEO-M8 veri sayfası](https://content.u-blox.com/sites/default/files/NEO-M8-FW3_DataSheet_UBX-15031086.pdf)). Kullanıcı modül VCC'sini 5 V olarak doğruladı;
+modül kartının tam modeli bilinmiyor. Sinyal hatlarının ESP32 GPIO'larına 3.3 V uyumlu
+olduğunu doğrulayın ve GPIO'lara 5 V uygulamayın.
+
+QMC5883L veya HMC5883L pusula GPIO21 (SDA) ve GPIO19 (SCL) I²C hattında kalır. JSON'da `mx/my/mz` mikrotesla
+(uT) cinsindedir. `gps_ok` ve `mag_ok`, sırasıyla 1500 ms ve 300 ms güncellik sınırlarını
+belirtir; `gps_seq` ve `mag_seq` yalnızca yeni sensör örneğinde ilerler. `gps_age_ms` ve
+`mag_age_ms` örnek yaşını verir, sensör hiç görülmediyse `4294967295` olur. `imu:0` ivme
+ve jiroskop verisinin sağlanmadığını belirtir. Pusula ofset/ölçek, montaj açısı ve manyetik
+sapma ayarları sketch'te adlandırılmış sabitlerdir; varsayılan ayarlar kalibrasyonsuzdur
+ve `compass_calibrated` bu nedenle `0` döner. `MAG_OFFSET_*_UT` sensör ofsetini çıkarır, `MAG_SCALE_*` her ekseni çarpar; başlık hesabına `COMPASS_MOUNTING_OFFSET_DEG` ve ardından `MAGNETIC_DECLINATION_DEG` eklenir. Kurulumda kuzey=0°, doğu=90°, güney=180°, batı=270° yönlerini kontrol edin. Jiroskop ve tilt compensation yoktur; heading ölçümü için pusula yatay tutulmalıdır. GNSS COG başlık yönü yerine kullanılmaz.
+
+Derleme: `~/.local/bin/arduino-cli compile --fqbn esp32:esp32:esp32
+arduino_ide/esp32_rover_serial_sensors`. Host parser testi: `g++ -std=c++11 -Wall
+-Wextra -Werror tests/test_nmea_gnss.cpp -o /tmp/test_nmea_gnss && /tmp/test_nmea_gnss`.

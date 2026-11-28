@@ -5,11 +5,12 @@
  *   BTS7960 Sol Motor  : RPWM = GPIO 25 (İleri), LPWM = GPIO 26 (Geri)
  *   BTS7960 Sağ Motor  : RPWM = GPIO 27 (İleri), LPWM = GPIO 14 (Geri)
  *   BTS7960 R_EN/L_EN  : 5V (veya 3.3V High)
- *   GY-521 (MPU6050)   : VCC = 3.3V, GND = GND, SDA = GPIO 21, SCL = GPIO 22
- *   GY-271 (QMC/HMC)   : VCC = 3.3V, GND = GND, SDA = GPIO 21, SCL = GPIO 22
+ *   M8N GNSS module    : module TX -> ESP32 GPIO 16 (UART2 RX)
+ *                        module RX <- ESP32 GPIO 17 (UART2 TX)
+ *   External compass  : QMC5883L or HMC5883L on I2C SDA=21, SCL=19
  *
  * Protokol (115200 baud, esp_hardware_bridge.py ile %100 uyumlu):
- *   TX (20 Hz JSON): {"ax":..,"ay":..,"az":..,"gx":..,"gy":..,"gz":..,"mx":..,"my":..,"mz":..,"heading":..}
+ *   TX (20 Hz JSON): GNSS fix, compass in microtesla, explicit sensor validity/age/sequence.
  *   RX Komutlar    : MOTOR:FWD:<0-255> | MOTOR:BACK:<0-255> | MOTOR:LEFT:<0-255> |
  *                    MOTOR:RIGHT:<0-255> | MOTOR:DIFF:<L>:<R> | MOTOR:STOP | CMD:SCAN
  */
@@ -17,6 +18,8 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <math.h>
+#include "nmea_gnss.h"
+#include "compass_status.h"
 
 #define PIN_LEFT_RPWM   25
 #define PIN_LEFT_LPWM   26
@@ -24,13 +27,22 @@
 #define PIN_RIGHT_LPWM  14
 
 #define PIN_I2C_SDA     21
-#define PIN_I2C_SCL     22
+#define PIN_I2C_SCL     19
 #define I2C_FREQ_HZ     400000
+#define PIN_GNSS_RX     16
+#define PIN_GNSS_TX     17
+#define GNSS_BAUD       9600
 
-#define MPU6050_ADDR_PRIMARY   0x68
-#define MPU6050_ADDR_ALT       0x69
 #define QMC5883L_ADDR          0x0D
 #define HMC5883L_ADDR          0x1E
+
+// Calibrate these for the installed compass before treating heading as navigation-grade.
+// Default values are identity corrections; calibration status is intentionally false.
+const bool COMPASS_CALIBRATED = false;
+const float MAG_OFFSET_X_UT = 0.0f, MAG_OFFSET_Y_UT = 0.0f, MAG_OFFSET_Z_UT = 0.0f;
+const float MAG_SCALE_X = 1.0f, MAG_SCALE_Y = 1.0f, MAG_SCALE_Z = 1.0f;
+const float COMPASS_MOUNTING_OFFSET_DEG = 0.0f;
+const float MAGNETIC_DECLINATION_DEG = 0.0f;
 
 #define PWM_FREQ        20000
 #define PWM_RES         10
@@ -43,21 +55,22 @@
 
 const uint32_t WATCHDOG_TIMEOUT_MS = 500;
 const uint32_t TELEMETRY_PERIOD_MS = 50;
+const uint32_t GNSS_MAX_AGE_MS = 1500;
+const uint32_t MAG_MAX_AGE_MS = 300;
 
 uint32_t last_cmd_ms = 0;
 uint32_t last_telemetry_ms = 0;
 String last_cmd_label = "MOTOR:STOP";
 String serial_buf;
 
-uint8_t mpu_addr = 0;
 enum MagType { MAG_NONE = 0, MAG_QMC5883L = 1, MAG_HMC5883L = 2 };
 MagType mag_type = MAG_NONE;
+NmeaGnss gnss;
+uint32_t mag_received_ms = 0, mag_sequence = 0;
+bool mag_sample_seen = false;
 
 struct Telemetry {
-    bool imu_ok = false;
     bool mag_ok = false;
-    float ax = 0.0f, ay = 0.0f, az = 9.81f;
-    float gx = 0.0f, gy = 0.0f, gz = 0.0f;
     float mx = 0.0f, my = 0.0f, mz = 0.0f;
     float heading = 0.0f;
 } telem;
@@ -131,15 +144,6 @@ bool i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
 }
 
 void initSensors() {
-    mpu_addr = i2cPing(MPU6050_ADDR_PRIMARY) ? MPU6050_ADDR_PRIMARY
-             : (i2cPing(MPU6050_ADDR_ALT) ? MPU6050_ADDR_ALT : 0);
-    if (mpu_addr != 0) {
-        i2cWriteReg(mpu_addr, 0x6B, 0x00);
-        i2cWriteReg(mpu_addr, 0x1A, 0x03);
-        i2cWriteReg(mpu_addr, 0x1B, 0x00);
-        i2cWriteReg(mpu_addr, 0x1C, 0x00);
-    }
-
     mag_type = MAG_NONE;
     if (i2cPing(QMC5883L_ADDR)) {
         mag_type = MAG_QMC5883L;
@@ -153,42 +157,34 @@ void initSensors() {
     }
 }
 
-bool readMpu6050() {
-    if (mpu_addr == 0) return false;
-    Wire.beginTransmission(mpu_addr);
-    Wire.write(0x3B);
-    if (Wire.endTransmission(false) != 0) return false;
-    if (Wire.requestFrom((int)mpu_addr, 14) != 14) return false;
-
-    int16_t raw_ax = (Wire.read() << 8) | Wire.read();
-    int16_t raw_ay = (Wire.read() << 8) | Wire.read();
-    int16_t raw_az = (Wire.read() << 8) | Wire.read();
-    (void)((Wire.read() << 8) | Wire.read());
-    int16_t raw_gx = (Wire.read() << 8) | Wire.read();
-    int16_t raw_gy = (Wire.read() << 8) | Wire.read();
-    int16_t raw_gz = (Wire.read() << 8) | Wire.read();
-
-    const float ACC_SCALE  = 9.80665f / 16384.0f;
-    const float GYRO_SCALE = (PI / 180.0f) / 131.0f;
-    telem.ax = raw_ax * ACC_SCALE;
-    telem.ay = raw_ay * ACC_SCALE;
-    telem.az = raw_az * ACC_SCALE;
-    telem.gx = raw_gx * GYRO_SCALE;
-    telem.gy = raw_gy * GYRO_SCALE;
-    telem.gz = raw_gz * GYRO_SCALE;
-    return true;
-}
-
 bool readMagnetometer() {
+    uint8_t address, statusReg;
+    if (mag_type == MAG_QMC5883L) {
+        address=QMC5883L_ADDR; statusReg=0x06;
+    } else if (mag_type == MAG_HMC5883L) {
+        address=HMC5883L_ADDR; statusReg=0x09;
+    } else return false;
+    Wire.beginTransmission(address); Wire.write(statusReg);
+    if (Wire.endTransmission(false)!=0 || Wire.requestFrom((int)address,1)!=1) return false;
+    uint8_t status=(uint8_t)Wire.read();
+    const bool locked=(mag_type==MAG_HMC5883L) && (status & 0x02);
+    // HMC LOCK can clear RDY; consume all six data bytes even in that state to unlock it.
+    if (mag_type==MAG_QMC5883L && !qmcSampleUsable(status)) return false;
+    if (mag_type==MAG_HMC5883L && !(status & 0x01) && !locked) return false;
+    bool hmcOverflow=false;
+
     if (mag_type == MAG_QMC5883L) {
         Wire.beginTransmission(QMC5883L_ADDR);
         Wire.write(0x00);
         if (Wire.endTransmission(false) != 0) return false;
         if (Wire.requestFrom((int)QMC5883L_ADDR, 6) != 6) return false;
-        int16_t rx = (int16_t)(Wire.read() | (Wire.read() << 8));
-        int16_t ry = (int16_t)(Wire.read() | (Wire.read() << 8));
-        int16_t rz = (int16_t)(Wire.read() | (Wire.read() << 8));
-        telem.mx = rx / 30.0f;
+        uint8_t xlo=Wire.read(); uint8_t xhi=Wire.read();
+        uint8_t ylo=Wire.read(); uint8_t yhi=Wire.read();
+        uint8_t zlo=Wire.read(); uint8_t zhi=Wire.read();
+        int16_t rx=(int16_t)((uint16_t)xlo|((uint16_t)xhi<<8));
+        int16_t ry=(int16_t)((uint16_t)ylo|((uint16_t)yhi<<8));
+        int16_t rz=(int16_t)((uint16_t)zlo|((uint16_t)zhi<<8));
+        telem.mx = rx / 30.0f; // QMC5883L nominal 3000 LSB/G = 30 LSB/uT
         telem.my = ry / 30.0f;
         telem.mz = rz / 30.0f;
     } else if (mag_type == MAG_HMC5883L) {
@@ -196,19 +192,30 @@ bool readMagnetometer() {
         Wire.write(0x03);
         if (Wire.endTransmission(false) != 0) return false;
         if (Wire.requestFrom((int)HMC5883L_ADDR, 6) != 6) return false;
-        int16_t rx = (int16_t)((Wire.read() << 8) | Wire.read());
-        int16_t rz = (int16_t)((Wire.read() << 8) | Wire.read());
-        int16_t ry = (int16_t)((Wire.read() << 8) | Wire.read());
+        uint8_t xhi=Wire.read(); uint8_t xlo=Wire.read();
+        uint8_t zhi=Wire.read(); uint8_t zlo=Wire.read();
+        uint8_t yhi=Wire.read(); uint8_t ylo=Wire.read();
+        int16_t rx=(int16_t)(((uint16_t)xhi<<8)|xlo);
+        int16_t rz=(int16_t)(((uint16_t)zhi<<8)|zlo);
+        int16_t ry=(int16_t)(((uint16_t)yhi<<8)|ylo);
+        hmcOverflow=(rx==-4096 || ry==-4096 || rz==-4096);
         telem.mx = rx / 10.9f;
         telem.my = ry / 10.9f;
         telem.mz = rz / 10.9f;
-    } else {
-        return false;
     }
 
-    float hdg = atan2f(telem.my, telem.mx) * (180.0f / PI);
-    if (hdg < 0.0f) hdg += 360.0f;
+    // Reading HMC's six bytes releases LOCK; raw -4096 and QMC OVL are invalid samples.
+    if (locked || hmcOverflow) return false;
+    telem.mx=(telem.mx-MAG_OFFSET_X_UT)*MAG_SCALE_X;
+    telem.my=(telem.my-MAG_OFFSET_Y_UT)*MAG_SCALE_Y;
+    telem.mz=(telem.mz-MAG_OFFSET_Z_UT)*MAG_SCALE_Z;
+    if (!isfinite(telem.mx) || !isfinite(telem.my) || !isfinite(telem.mz) ||
+        (telem.mx==0.0f && telem.my==0.0f)) return false;
+    float hdg = atan2f(telem.my, telem.mx) * (180.0f / PI) + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG;
+    hdg=fmodf(hdg,360.0f);
+    if (hdg<0.0f) hdg+=360.0f;
     telem.heading = hdg;
+    mag_received_ms=millis(); ++mag_sequence; mag_sample_seen=true;
     return true;
 }
 
@@ -236,6 +243,8 @@ void handleSerialCommand(String line) {
         return;
     }
     if (line == "CMD:SCAN") {
+        stopMotors();
+        last_cmd_ms=millis();
         initSensors();
         printI2cScan();
         return;
@@ -284,11 +293,14 @@ void setup() {
 
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
     Wire.setClock(I2C_FREQ_HZ);
+    Wire.setTimeOut(20);
     initSensors();
+    Serial2.begin(GNSS_BAUD, SERIAL_8N1, PIN_GNSS_RX, PIN_GNSS_TX);
     printI2cScan();
 }
 
 void loop() {
+    while (Serial2.available()>0) gnss.feed((char)Serial2.read(),millis());
     while (Serial.available() > 0) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {
@@ -308,18 +320,27 @@ void loop() {
 
     if (now - last_telemetry_ms >= TELEMETRY_PERIOD_MS) {
         last_telemetry_ms = now;
-        telem.imu_ok = readMpu6050();
         telem.mag_ok = readMagnetometer();
+        const uint32_t now_ms=millis();
+        if (!mag_sample_seen || (uint32_t)(now_ms-mag_received_ms)>MAG_MAX_AGE_MS) telem.mag_ok=false;
+        const GnssFix &fix=gnss.fix();
+        bool gps_ok=gnss.fresh(now_ms,GNSS_MAX_AGE_MS);
+        uint32_t gps_age=fix.sequence ? (uint32_t)(now_ms-fix.received_ms) : UINT32_MAX;
+        uint32_t mag_age=mag_sample_seen ? (uint32_t)(now_ms-mag_received_ms) : UINT32_MAX;
         const char* mag_name = (mag_type == MAG_QMC5883L) ? "QMC5883L"
                              : (mag_type == MAG_HMC5883L) ? "HMC5883L" : "NONE";
         Serial.printf(
-            "{\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f,\"gx\":%.4f,\"gy\":%.4f,\"gz\":%.4f,"
-            "\"mx\":%.2f,\"my\":%.2f,\"mz\":%.2f,\"heading\":%.1f,"
-            "\"imu\":%d,\"mag\":\"%s\",\"mag_ok\":%d,\"cmd\":\"%s\"}\n",
-            telem.ax, telem.ay, telem.az,
-            telem.gx, telem.gy, telem.gz,
-            telem.mx, telem.my, telem.mz, telem.heading,
-            telem.imu_ok ? 1 : 0, mag_name, telem.mag_ok ? 1 : 0,
+            "{\"imu\":0,\"gps_ok\":%d,\"fix_quality\":%u,\"sats\":%u,\"hdop\":%.2f,"
+            "\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,\"gps_age_ms\":%lu,\"gps_seq\":%lu,"
+            "\"mag\":\"%s\",\"mag_ok\":%d,\"mag_age_ms\":%lu,\"mag_seq\":%lu,"
+            "\"mx\":%.2f,\"my\":%.2f,\"mz\":%.2f,\"mag_unit\":\"uT\",\"heading\":%.1f,"
+            "\"compass_calibrated\":%d,\"cmd\":\"%s\"}\n",
+            gps_ok?1:0, gps_ok?fix.quality:0, gps_ok?fix.satellites:0, gps_ok?fix.hdop:0.0f,
+            gps_ok?fix.latitude:0.0, gps_ok?fix.longitude:0.0, gps_ok?fix.altitude_m:0.0f,
+            (unsigned long)gps_age,(unsigned long)fix.sequence, mag_name, telem.mag_ok?1:0,
+            (unsigned long)mag_age,(unsigned long)mag_sequence,
+            telem.mag_ok?telem.mx:0.0f, telem.mag_ok?telem.my:0.0f, telem.mag_ok?telem.mz:0.0f,
+            telem.mag_ok?telem.heading:0.0f,COMPASS_CALIBRATED?1:0,
             last_cmd_label.c_str()
         );
     }
