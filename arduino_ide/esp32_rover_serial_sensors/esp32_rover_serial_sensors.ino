@@ -19,6 +19,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
+#include <ArduinoOTA.h>
 #include <math.h>
 #include "nmea_gnss.h"
 #include "compass_status.h"
@@ -46,7 +47,9 @@ String tcp_buf;
 #define GNSS_BAUD       9600
 
 #define QMC5883L_ADDR          0x0D
+#define QMC5883P_ADDR          0x2C
 #define HMC5883L_ADDR          0x1E
+#define IST8310_ADDR           0x0E
 #define MPU6050_ADDR_PRIMARY   0x68
 #define MPU6050_ADDR_ALT       0x69
 
@@ -72,13 +75,22 @@ const uint32_t TELEMETRY_PERIOD_MS = 50;
 const uint32_t GNSS_MAX_AGE_MS = 1500;
 const uint32_t MAG_MAX_AGE_MS = 300;
 const uint32_t IMU_MAX_AGE_MS = 300;
+const uint32_t MAG_RECOVERY_PERIOD_MS = 3000;
 
 uint32_t last_cmd_ms = 0;
 uint32_t last_telemetry_ms = 0;
+uint32_t last_mag_recovery_ms = 0;
+uint32_t mag_recovery_count = 0;
 String last_cmd_label = "MOTOR:STOP";
 String serial_buf;
 
-enum MagType { MAG_NONE = 0, MAG_QMC5883L = 1, MAG_HMC5883L = 2 };
+enum MagType {
+    MAG_NONE = 0,
+    MAG_QMC5883L = 1,
+    MAG_HMC5883L = 2,
+    MAG_QMC5883P = 3,
+    MAG_IST8310  = 4
+};
 MagType mag_type = MAG_NONE;
 uint8_t imu_addr = 0;
 uint8_t imu_who_am_i = 0;
@@ -183,18 +195,60 @@ bool i2cReadRegBus(TwoWire &bus, uint8_t addr, uint8_t reg, uint8_t &out) {
     return true;
 }
 
-void initSensors() {
+void recoverI2cBus(TwoWire &bus, int sdaPin, int sclPin, uint32_t freqHz) {
+    bus.end();
+    pinMode(sdaPin, INPUT_PULLUP);
+    pinMode(sclPin, OUTPUT);
+    digitalWrite(sclPin, HIGH);
+    delayMicroseconds(10);
+    // 9 clock pulses to release any slave holding SDA low
+    for (int i = 0; i < 9; i++) {
+        digitalWrite(sclPin, LOW);
+        delayMicroseconds(10);
+        digitalWrite(sclPin, HIGH);
+        delayMicroseconds(10);
+    }
+    // Generate STOP condition
+    pinMode(sdaPin, OUTPUT);
+    digitalWrite(sdaPin, LOW);
+    delayMicroseconds(10);
+    digitalWrite(sclPin, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(sdaPin, HIGH);
+    delayMicroseconds(10);
+
+    bus.begin(sdaPin, sclPin);
+    bus.setClock(freqHz);
+    bus.setTimeOut(20);
+}
+
+void initMagnetometer() {
     mag_type = MAG_NONE;
     if (i2cPing(QMC5883L_ADDR)) {
         mag_type = MAG_QMC5883L;
         i2cWriteReg(QMC5883L_ADDR, 0x0B, 0x01);
         i2cWriteReg(QMC5883L_ADDR, 0x09, 0x1D);
+    } else if (i2cPing(QMC5883P_ADDR)) {
+        mag_type = MAG_QMC5883P;
+        i2cWriteReg(QMC5883P_ADDR, 0x0B, 0x08); // Set/Reset on, +/-8G
+        i2cWriteReg(QMC5883P_ADDR, 0x0A, 0xCF); // Continuous mode, 200Hz
     } else if (i2cPing(HMC5883L_ADDR)) {
         mag_type = MAG_HMC5883L;
         i2cWriteReg(HMC5883L_ADDR, 0x00, 0x70);
         i2cWriteReg(HMC5883L_ADDR, 0x01, 0x20);
         i2cWriteReg(HMC5883L_ADDR, 0x02, 0x00);
+    } else if (i2cPing(IST8310_ADDR)) {
+        mag_type = MAG_IST8310;
+        i2cWriteReg(IST8310_ADDR, 0x0B, 0x08); // Reset
+        delay(5);
+        i2cWriteReg(IST8310_ADDR, 0x41, 0x24); // Average 16x
+        i2cWriteReg(IST8310_ADDR, 0x42, 0xC0); // Pulse duration normal
+        i2cWriteReg(IST8310_ADDR, 0x0A, 0x01); // Trigger single measurement
     }
+}
+
+void initSensors() {
+    initMagnetometer();
 
     imu_addr = 0;
     imu_who_am_i = 0;
@@ -251,16 +305,26 @@ bool readMagnetometer() {
     uint8_t address, statusReg;
     if (mag_type == MAG_QMC5883L) {
         address=QMC5883L_ADDR; statusReg=0x06;
+    } else if (mag_type == MAG_QMC5883P) {
+        address=QMC5883P_ADDR; statusReg=0x09;
     } else if (mag_type == MAG_HMC5883L) {
         address=HMC5883L_ADDR; statusReg=0x09;
+    } else if (mag_type == MAG_IST8310) {
+        address=IST8310_ADDR; statusReg=0x02;
     } else return false;
+
     Wire.beginTransmission(address); Wire.write(statusReg);
     if (Wire.endTransmission(false)!=0 || Wire.requestFrom((int)address,1)!=1) return false;
     uint8_t status=(uint8_t)Wire.read();
     const bool locked=(mag_type==MAG_HMC5883L) && (status & 0x02);
     // HMC LOCK can clear RDY; consume all six data bytes even in that state to unlock it.
     if (mag_type==MAG_QMC5883L && !qmcSampleUsable(status)) return false;
+    if (mag_type==MAG_QMC5883P && !(status & 0x01)) return false;
     if (mag_type==MAG_HMC5883L && !(status & 0x01) && !locked) return false;
+    if (mag_type==MAG_IST8310 && !(status & 0x01)) {
+        i2cWriteReg(IST8310_ADDR, 0x0A, 0x01); // re-trigger single measurement
+        return false;
+    }
     bool hmcOverflow=false;
 
     if (mag_type == MAG_QMC5883L) {
@@ -275,6 +339,20 @@ bool readMagnetometer() {
         int16_t ry=(int16_t)((uint16_t)ylo|((uint16_t)yhi<<8));
         int16_t rz=(int16_t)((uint16_t)zlo|((uint16_t)zhi<<8));
         telem.mx = rx / 30.0f; // QMC5883L nominal 3000 LSB/G = 30 LSB/uT
+        telem.my = ry / 30.0f;
+        telem.mz = rz / 30.0f;
+    } else if (mag_type == MAG_QMC5883P) {
+        Wire.beginTransmission(QMC5883P_ADDR);
+        Wire.write(0x01);
+        if (Wire.endTransmission(false) != 0) return false;
+        if (Wire.requestFrom((int)QMC5883P_ADDR, 6) != 6) return false;
+        uint8_t xlo=Wire.read(); uint8_t xhi=Wire.read();
+        uint8_t ylo=Wire.read(); uint8_t yhi=Wire.read();
+        uint8_t zlo=Wire.read(); uint8_t zhi=Wire.read();
+        int16_t rx=(int16_t)((uint16_t)xlo|((uint16_t)xhi<<8));
+        int16_t ry=(int16_t)((uint16_t)ylo|((uint16_t)yhi<<8));
+        int16_t rz=(int16_t)((uint16_t)zlo|((uint16_t)zhi<<8));
+        telem.mx = rx / 30.0f; // QMC5883P +/-8G: 3000 LSB/G = 30 LSB/uT
         telem.my = ry / 30.0f;
         telem.mz = rz / 30.0f;
     } else if (mag_type == MAG_HMC5883L) {
@@ -292,6 +370,21 @@ bool readMagnetometer() {
         telem.mx = rx / 10.9f;
         telem.my = ry / 10.9f;
         telem.mz = rz / 10.9f;
+    } else if (mag_type == MAG_IST8310) {
+        Wire.beginTransmission(IST8310_ADDR);
+        Wire.write(0x03);
+        if (Wire.endTransmission(false) != 0) return false;
+        if (Wire.requestFrom((int)IST8310_ADDR, 6) != 6) return false;
+        uint8_t xlo=Wire.read(); uint8_t xhi=Wire.read();
+        uint8_t ylo=Wire.read(); uint8_t yhi=Wire.read();
+        uint8_t zlo=Wire.read(); uint8_t zhi=Wire.read();
+        int16_t rx=(int16_t)((uint16_t)xlo|((uint16_t)xhi<<8));
+        int16_t ry=(int16_t)((uint16_t)ylo|((uint16_t)yhi<<8));
+        int16_t rz=(int16_t)((uint16_t)zlo|((uint16_t)zhi<<8));
+        telem.mx = rx * 0.3f; // IST8310: 0.3 uT/LSB
+        telem.my = ry * 0.3f;
+        telem.mz = rz * 0.3f;
+        i2cWriteReg(IST8310_ADDR, 0x0A, 0x01); // trigger next single measurement
     }
 
     // Reading HMC's six bytes releases LOCK; raw -4096 and QMC OVL are invalid samples.
@@ -347,6 +440,28 @@ void printI2cScan() {
     }
 }
 
+void dumpBusRegisters(const char* busName, TwoWire &bus) {
+    static char reg_buf[440];
+    for (uint8_t addr = 1; addr < 127; addr++) {
+        if (!i2cPingBus(bus, addr)) continue;
+        int pos = snprintf(reg_buf, sizeof(reg_buf), "{\"reg_dump\":{\"bus\":\"%s\",\"addr\":\"0x%02X\",\"r00_1f\":\"", busName, addr);
+        for (uint8_t reg = 0; reg < 0x20 && pos < (int)sizeof(reg_buf) - 48; reg++) {
+            uint8_t val = 0;
+            if (i2cReadRegBus(bus, addr, reg, val)) {
+                pos += snprintf(reg_buf + pos, sizeof(reg_buf) - pos, "%02X", val);
+            } else {
+                pos += snprintf(reg_buf + pos, sizeof(reg_buf) - pos, "--");
+            }
+            if (reg < 0x1F) pos += snprintf(reg_buf + pos, sizeof(reg_buf) - pos, " ");
+        }
+        uint8_t r75 = 0;
+        bool ok75 = i2cReadRegBus(bus, addr, 0x75, r75);
+        pos += snprintf(reg_buf + pos, sizeof(reg_buf) - pos, "\",\"r75\":\"%s\"}}\n",
+                        ok75 ? String(r75, HEX).c_str() : "--");
+        if (pos > 0) broadcastLine(reg_buf, (size_t)min(pos, (int)sizeof(reg_buf) - 1));
+    }
+}
+
 void handleSerialCommand(String line) {
     line.trim();
     if (line.isEmpty()) return;
@@ -360,8 +475,19 @@ void handleSerialCommand(String line) {
     if (line == "CMD:SCAN") {
         stopMotors();
         last_cmd_ms=millis();
+        recoverI2cBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
         initSensors();
         printI2cScan();
+        return;
+    }
+    if (line == "CMD:REGS") {
+        stopMotors();
+        last_cmd_ms=millis();
+        recoverI2cBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+        initSensors();
+        printI2cScan();
+        dumpBusRegisters("i2c0_d32_d33", Wire);
+        dumpBusRegisters("i2c1_d23_d22", Wire1);
         return;
     }
     if (line.startsWith("MOTOR:FWD:")) {
@@ -411,14 +537,11 @@ void setup() {
     WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
     tcpServer.begin();
     tcpServer.setNoDelay(true);
+    ArduinoOTA.setHostname("earendil-esp32");
+    ArduinoOTA.begin();
 
-    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-    Wire.setClock(I2C_FREQ_HZ);
-    Wire.setTimeOut(20);
-
-    Wire1.begin(PIN_IMU_SDA, PIN_IMU_SCL);
-    Wire1.setClock(100000);
-    Wire1.setTimeOut(20);
+    recoverI2cBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+    recoverI2cBus(Wire1, PIN_IMU_SDA, PIN_IMU_SCL, 100000);
 
     initSensors();
     Serial2.begin(GNSS_BAUD, SERIAL_8N1, PIN_GNSS_RX, PIN_GNSS_TX);
@@ -426,6 +549,8 @@ void setup() {
 }
 
 void loop() {
+    ArduinoOTA.handle();
+
     while (Serial2.available()>0) {
         ++gps_raw_bytes;
         gnss.feed((char)Serial2.read(),millis());
@@ -471,6 +596,14 @@ void loop() {
         stopMotors();
     }
 
+    // Periodic automatic magnetometer I2C bus recovery every 3 seconds when unhealthy/disconnected
+    if ((mag_type == MAG_NONE || !telem.mag_ok) && (now - last_mag_recovery_ms >= MAG_RECOVERY_PERIOD_MS)) {
+        last_mag_recovery_ms = now;
+        ++mag_recovery_count;
+        recoverI2cBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+        initMagnetometer();
+    }
+
     if (now - last_telemetry_ms >= TELEMETRY_PERIOD_MS) {
         last_telemetry_ms = now;
         telem.mag_ok = readMagnetometer();
@@ -483,7 +616,9 @@ void loop() {
         uint32_t gps_age=fix.sequence ? (uint32_t)(now_ms-fix.received_ms) : UINT32_MAX;
         uint32_t mag_age=mag_sample_seen ? (uint32_t)(now_ms-mag_received_ms) : UINT32_MAX;
         const char* mag_name = (mag_type == MAG_QMC5883L) ? "QMC5883L"
-                             : (mag_type == MAG_HMC5883L) ? "HMC5883L" : "NONE";
+                             : (mag_type == MAG_QMC5883P) ? "QMC5883P"
+                             : (mag_type == MAG_HMC5883L) ? "HMC5883L"
+                             : (mag_type == MAG_IST8310)  ? "IST8310" : "NONE";
         static char json_buf[512];
         int n = snprintf(
             json_buf, sizeof(json_buf),
@@ -491,7 +626,7 @@ void loop() {
             "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
             "\"gps_ok\":%d,\"gps_bytes\":%lu,\"fix_quality\":%u,\"sats\":%u,\"hdop\":%.2f,"
             "\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,\"gps_age_ms\":%lu,\"gps_seq\":%lu,"
-            "\"mag\":\"%s\",\"mag_ok\":%d,\"mag_age_ms\":%lu,\"mag_seq\":%lu,"
+            "\"mag\":\"%s\",\"mag_ok\":%d,\"mag_rec\":%lu,\"mag_age_ms\":%lu,\"mag_seq\":%lu,"
             "\"mx\":%.2f,\"my\":%.2f,\"mz\":%.2f,\"mag_unit\":\"uT\",\"heading\":%.1f,"
             "\"compass_calibrated\":%d,\"cmd\":\"%s\"}\n",
             telem.imu_ok?1:0, imu_who_am_i,
@@ -500,7 +635,7 @@ void loop() {
             gps_ok?1:0, (unsigned long)gps_raw_bytes, gps_ok?fix.quality:0, gps_ok?fix.satellites:0, gps_ok?fix.hdop:0.0f,
             gps_ok?fix.latitude:0.0, gps_ok?fix.longitude:0.0, gps_ok?fix.altitude_m:0.0f,
             (unsigned long)gps_age,(unsigned long)fix.sequence, mag_name, telem.mag_ok?1:0,
-            (unsigned long)mag_age,(unsigned long)mag_sequence,
+            (unsigned long)mag_recovery_count, (unsigned long)mag_age,(unsigned long)mag_sequence,
             telem.mag_ok?telem.mx:0.0f, telem.mag_ok?telem.my:0.0f, telem.mag_ok?telem.mz:0.0f,
             telem.mag_ok?telem.heading:0.0f,COMPASS_CALIBRATED?1:0,
             last_cmd_label.c_str()
