@@ -11,14 +11,78 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import sys
 import time
 
-import serial
+try:
+    import serial
+except ImportError:
+    serial = None
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyUSB0"
+TARGET = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyUSB0"
 BAUD = 115200
 CALIB_SEC = 5.0
+
+
+class LineStream:
+    """Unified line reader/writer for USB serial or Wi-Fi TCP (`tcp://host:port`)."""
+
+    def __init__(self, target: str):
+        self.target = target
+        self._ser = None
+        self._sock = None
+        self._file = None
+
+    def __enter__(self):
+        if self.target.startswith("tcp://"):
+            addr = self.target[len("tcp://"):]
+            host, _, port_s = addr.partition(":")
+            port = int(port_s or "8888")
+            self._sock = socket.create_connection((host, port), timeout=5.0)
+            self._sock.settimeout(0.5)
+            self._file = self._sock.makefile("rb")
+        else:
+            if serial is None:
+                raise RuntimeError("pyserial kurulu değil")
+            self._ser = serial.Serial(self.target, BAUD, timeout=0.5)
+            time.sleep(1.3)
+            self._ser.reset_input_buffer()
+        return self
+
+    def __exit__(self, *_):
+        if self._file:
+            try:
+                self._file.close()
+            except Exception:
+                pass
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+        if self._ser:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+
+    def send(self, data: bytes) -> None:
+        if self._sock:
+            self._sock.sendall(data)
+        elif self._ser:
+            self._ser.write(data)
+            self._ser.flush()
+
+    def readline(self) -> bytes:
+        if self._file:
+            try:
+                return self._file.readline()
+            except socket.timeout:
+                return b""
+        if self._ser:
+            return self._ser.readline()
+        return b""
 
 
 def accel_roll_pitch_deg(ax: float, ay: float, az: float) -> tuple[float, float]:
@@ -53,21 +117,18 @@ def bar(val: float, limit: float, width: int = 22) -> str:
 
 def main() -> None:
     print("\033[2J\033[H\033[1;36m=== EARENDİL ROVER — TOPLU SENSÖR CANLI MONİTÖRÜ ===\033[0m")
-    print(f"Port: {PORT} @ {BAUD} baud | Motorlar: \033[1;32mSTOP (kilitli)\033[0m\n")
+    print(f"Bağlantı: {TARGET} | Motorlar: \033[1;32mSTOP (kilitli)\033[0m\n")
 
     try:
-        ser = serial.Serial(PORT, BAUD, timeout=0.5)
+        stream = LineStream(TARGET)
+        stream.open() if hasattr(stream, "open") else None
     except Exception as exc:
-        print(f"\033[1;31mHATA: {PORT} açılamadı: {exc}\033[0m")
+        print(f"\033[1;31mHATA: {TARGET} açılamadı: {exc}\033[0m")
         input("\nKapatmak için Enter'a basın...")
         return
 
-    with ser:
-        time.sleep(1.3)
-        ser.reset_input_buffer()
-        ser.write(b"MOTOR:STOP\n")
-        ser.write(b"CMD:SCAN\n")
-        ser.flush()
+    with stream:
+        stream.send(b"MOTOR:STOP\nCMD:SCAN\n")
 
         i2c0_list: list[str] = []
         i2c1_list: list[str] = []
@@ -80,7 +141,7 @@ def main() -> None:
             elapsed = time.monotonic() - t_start
             if elapsed >= CALIB_SEC:
                 break
-            raw = ser.readline()
+            raw = stream.readline()
             if not raw:
                 continue
             try:
@@ -121,7 +182,7 @@ def main() -> None:
 
         try:
             while True:
-                raw = ser.readline()
+                raw = stream.readline()
                 if not raw:
                     continue
                 try:

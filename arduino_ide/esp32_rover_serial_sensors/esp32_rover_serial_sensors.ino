@@ -18,9 +18,18 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
 #include <math.h>
 #include "nmea_gnss.h"
 #include "compass_status.h"
+
+#define WIFI_AP_SSID    "EarendilRover-ESP32"
+#define WIFI_AP_PASS    "earendil27"
+#define TCP_PORT        8888
+
+WiFiServer tcpServer(TCP_PORT);
+WiFiClient tcpClient;
+String tcp_buf;
 
 #define PIN_LEFT_RPWM   25
 #define PIN_LEFT_LPWM   26
@@ -299,26 +308,42 @@ bool readMagnetometer() {
     return true;
 }
 
+void broadcastLine(const char* buf, size_t len) {
+    Serial.write((const uint8_t*)buf, len);
+    if (tcpClient && tcpClient.connected()) {
+        tcpClient.write((const uint8_t*)buf, len);
+    }
+}
+
 void printI2cScan() {
-    Serial.print("{\"i2c_scan\":[");
+    static char scan_buf[320];
+    int pos = snprintf(scan_buf, sizeof(scan_buf), "{\"i2c_scan\":[");
     bool first = true;
-    for (uint8_t addr = 1; addr < 127; addr++) {
+    for (uint8_t addr = 1; addr < 127 && pos < (int)sizeof(scan_buf) - 64; addr++) {
         if (i2cPingBus(Wire, addr)) {
-            if (!first) Serial.print(",");
-            Serial.printf("\"0x%02X\"", addr);
+            pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "%s\"0x%02X\"", first ? "" : ",", addr);
             first = false;
         }
     }
-    Serial.print("],\"i2c1_imu_scan\":[");
+    pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "],\"i2c1_imu_scan\":[");
     bool first1 = true;
-    for (uint8_t addr = 1; addr < 127; addr++) {
+    for (uint8_t addr = 1; addr < 127 && pos < (int)sizeof(scan_buf) - 48; addr++) {
         if (i2cPingBus(Wire1, addr)) {
-            if (!first1) Serial.print(",");
-            Serial.printf("\"0x%02X\"", addr);
+            pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "%s\"0x%02X\"", first1 ? "" : ",", addr);
             first1 = false;
         }
     }
-    Serial.printf("],\"imu_addr\":\"0x%02X\",\"imu_who_am_i\":\"0x%02X\"}\n", imu_addr, imu_who_am_i);
+    pos += snprintf(
+        scan_buf + pos,
+        sizeof(scan_buf) - pos,
+        "],\"imu_addr\":\"0x%02X\",\"imu_who_am_i\":\"0x%02X\",\"wifi_ip\":\"%s\"}\n",
+        imu_addr,
+        imu_who_am_i,
+        WiFi.softAPIP().toString().c_str()
+    );
+    if (pos > 0) {
+        broadcastLine(scan_buf, (size_t)min(pos, (int)sizeof(scan_buf) - 1));
+    }
 }
 
 void handleSerialCommand(String line) {
@@ -381,6 +406,11 @@ void setup() {
     setupPwmPin(PIN_RIGHT_LPWM, CH_RIGHT_LPWM);
     stopMotors();
 
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+    tcpServer.begin();
+    tcpServer.setNoDelay(true);
+
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
     Wire.setClock(I2C_FREQ_HZ);
     Wire.setTimeOut(20);
@@ -396,6 +426,30 @@ void setup() {
 
 void loop() {
     while (Serial2.available()>0) gnss.feed((char)Serial2.read(),millis());
+
+    // Accept new Wi-Fi TCP client (replace stale client cleanly)
+    if (tcpServer.hasClient()) {
+        if (tcpClient) tcpClient.stop();
+        tcpClient = tcpServer.available();
+        tcpClient.setNoDelay(true);
+        tcp_buf = "";
+        printI2cScan();
+    }
+
+    // Read commands from Wi-Fi TCP
+    while (tcpClient && tcpClient.connected() && tcpClient.available() > 0) {
+        char c = (char)tcpClient.read();
+        if (c == '\n' || c == '\r') {
+            if (!tcp_buf.isEmpty()) {
+                handleSerialCommand(tcp_buf);
+                tcp_buf = "";
+            }
+        } else if (tcp_buf.length() < 96) {
+            tcp_buf += c;
+        }
+    }
+
+    // Read commands from USB Serial
     while (Serial.available() > 0) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {
@@ -448,7 +502,7 @@ void loop() {
             last_cmd_label.c_str()
         );
         if (n > 0) {
-            Serial.write((const uint8_t*)json_buf, (size_t)min(n, (int)sizeof(json_buf) - 1));
+            broadcastLine(json_buf, (size_t)min(n, (int)sizeof(json_buf) - 1));
         }
     }
 }
