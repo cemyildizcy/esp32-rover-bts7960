@@ -7,8 +7,8 @@
  *   BTS7960 R_EN/L_EN  : 5V (veya 3.3V High)
  *   M8N GNSS module    : module TX -> ESP32 GPIO 16 (UART2 RX)
  *                        module RX <- ESP32 GPIO 17 (UART2 TX)
- *   External compass   : QMC5883L or HMC5883L on I2C0 (Wire)  SDA=21, SCL=19
- *   GY-521 (MPU6050)   : MPU6050 IMU         on I2C1 (Wire1) SDA=23, SCL=22
+ *   External compass   : QMC5883L or HMC5883L on I2C0 (Wire)  SDA=32, SCL=33 (100 kHz)
+ *   GY-521 (MPU6050)   : MPU6050 IMU         on I2C1 (Wire1) SDA=23, SCL=22 (100 kHz)
  *
  * Protokol (115200 baud, esp_hardware_bridge.py ile %100 uyumlu):
  *   TX (20 Hz JSON): GNSS fix, compass in microtesla, GY-521 IMU (ax/ay/az m/s^2, gx/gy/gz rad/s).
@@ -36,11 +36,11 @@ String tcp_buf;
 #define PIN_RIGHT_RPWM  27
 #define PIN_RIGHT_LPWM  14
 
-#define PIN_I2C_SDA     21
-#define PIN_I2C_SCL     19
+#define PIN_I2C_SDA     32
+#define PIN_I2C_SCL     33
 #define PIN_IMU_SDA     23
 #define PIN_IMU_SCL     22
-#define I2C_FREQ_HZ     400000
+#define I2C_FREQ_HZ     100000
 #define PIN_GNSS_RX     16
 #define PIN_GNSS_TX     17
 #define GNSS_BAUD       9600
@@ -83,6 +83,7 @@ MagType mag_type = MAG_NONE;
 uint8_t imu_addr = 0;
 uint8_t imu_who_am_i = 0;
 NmeaGnss gnss;
+uint32_t gps_raw_bytes = 0;
 uint32_t mag_received_ms = 0, mag_sequence = 0;
 bool mag_sample_seen = false;
 uint32_t imu_received_ms = 0, imu_sequence = 0;
@@ -425,7 +426,10 @@ void setup() {
 }
 
 void loop() {
-    while (Serial2.available()>0) gnss.feed((char)Serial2.read(),millis());
+    while (Serial2.available()>0) {
+        ++gps_raw_bytes;
+        gnss.feed((char)Serial2.read(),millis());
+    }
 
     // Accept new Wi-Fi TCP client (replace stale client cleanly)
     if (tcpServer.hasClient()) {
@@ -485,7 +489,7 @@ void loop() {
             json_buf, sizeof(json_buf),
             "{\"imu\":%d,\"imu_who\":\"0x%02X\",\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f,"
             "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
-            "\"gps_ok\":%d,\"fix_quality\":%u,\"sats\":%u,\"hdop\":%.2f,"
+            "\"gps_ok\":%d,\"gps_bytes\":%lu,\"fix_quality\":%u,\"sats\":%u,\"hdop\":%.2f,"
             "\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,\"gps_age_ms\":%lu,\"gps_seq\":%lu,"
             "\"mag\":\"%s\",\"mag_ok\":%d,\"mag_age_ms\":%lu,\"mag_seq\":%lu,"
             "\"mx\":%.2f,\"my\":%.2f,\"mz\":%.2f,\"mag_unit\":\"uT\",\"heading\":%.1f,"
@@ -493,7 +497,7 @@ void loop() {
             telem.imu_ok?1:0, imu_who_am_i,
             telem.imu_ok?telem.ax:0.0f, telem.imu_ok?telem.ay:0.0f, telem.imu_ok?telem.az:0.0f,
             telem.imu_ok?telem.gx:0.0f, telem.imu_ok?telem.gy:0.0f, telem.imu_ok?telem.gz:0.0f,
-            gps_ok?1:0, gps_ok?fix.quality:0, gps_ok?fix.satellites:0, gps_ok?fix.hdop:0.0f,
+            gps_ok?1:0, (unsigned long)gps_raw_bytes, gps_ok?fix.quality:0, gps_ok?fix.satellites:0, gps_ok?fix.hdop:0.0f,
             gps_ok?fix.latitude:0.0, gps_ok?fix.longitude:0.0, gps_ok?fix.altitude_m:0.0f,
             (unsigned long)gps_age,(unsigned long)fix.sequence, mag_name, telem.mag_ok?1:0,
             (unsigned long)mag_age,(unsigned long)mag_sequence,

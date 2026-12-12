@@ -235,6 +235,7 @@ def main() -> None:
 
                 # --- M8N GPS ---
                 gps_ok = bool(d.get("gps_ok"))
+                gps_bytes = int(d.get("gps_bytes", 0))
                 fix_q = int(d.get("fix_quality", 0))
                 sats = int(d.get("sats", 0))
                 hdop = float(d.get("hdop", 0.0))
@@ -247,15 +248,15 @@ def main() -> None:
                 mag_badge = f"\033[1;32mOK ({mag_chip})\033[0m" if mag_ok else f"\033[1;31mYOK ({mag_chip})\033[0m"
                 if gps_ok:
                     gps_badge = f"\033[1;32mFIX OK (Q={fix_q}, {sats} uydu)\033[0m"
-                elif gps_seq > 0:
-                    gps_badge = f"\033[1;33mNMEA VAR — UYDU ARIYOR ({sats} uydu)\033[0m"
+                elif gps_bytes > 0:
+                    gps_badge = f"\033[1;33mVERİ AKIYOR ({gps_bytes} B) — UYDU ARIYOR\033[0m"
                 else:
-                    gps_badge = "\033[1;33mFIX YOK (Kapalı alan / NMEA bekleniyor)\033[0m"
+                    gps_badge = "\033[1;31mVERİ YOK (0 B — TX/RX veya güç kontrol)\033[0m"
 
                 out = (
                     "\033[2J\033[H"
                     "\033[1;36m=== EARENDİL ROVER — TOPLU SENSÖR CANLI MONİTÖRÜ ===\033[0m\n"
-                    f"I2C0 (D21/D19): {i2c0_list} | I2C1 (D23/D22): {i2c1_list} | "
+                    f"I2C0 (D32/D33): {i2c0_list} | I2C1 (D23/D22): {i2c1_list} | "
                     f"Motor: \033[1;32m{d.get('cmd', 'STOP')}\033[0m\n"
                     "══════════════════════════════════════════════════════════════════\n"
                     f" [1] GY-521 IMU (D23/D22) : {imu_badge}  (WHO_AM_I={d.get('imu_who', '0x00')})\n"
@@ -265,7 +266,7 @@ def main() -> None:
                     f"     İvme  : ax={ax:+6.2f}  ay={ay:+6.2f}  az={az:+6.2f} m/s²\n"
                     f"     Gyro  : gx={math.degrees(gx):+6.1f}  gy={math.degrees(gy):+6.1f}  gz={math.degrees(gz):+6.1f} °/s\n"
                     "──────────────────────────────────────────────────────────────────\n"
-                    f" [2] M8N PUSULA (D21/D19) : {mag_badge}  (seq={mag_seq})\n"
+                    f" [2] M8N PUSULA (D32/D33) : {mag_badge}  (seq={mag_seq})\n"
                     f"     Yön   : \033[1;33m{heading:6.1f}°  {compass_cardinal(heading)}\033[0m   |  |B| = {field_ut:6.1f} µT\n"
                     f"     Eksen : mx={mx:+6.1f}  my={my:+6.1f}  mz={mz:+6.1f} µT\n"
                     "──────────────────────────────────────────────────────────────────\n"
