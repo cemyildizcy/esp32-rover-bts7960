@@ -32,7 +32,7 @@ class LineStream:
         self.target = target
         self._ser = None
         self._sock = None
-        self._file = None
+        self._rx_buf = bytearray()
 
     def __enter__(self):
         if self.target.startswith("tcp://"):
@@ -41,7 +41,6 @@ class LineStream:
             port = int(port_s or "8888")
             self._sock = socket.create_connection((host, port), timeout=5.0)
             self._sock.settimeout(0.5)
-            self._file = self._sock.makefile("rb")
         else:
             if serial is None:
                 raise RuntimeError("pyserial kurulu değil")
@@ -51,11 +50,6 @@ class LineStream:
         return self
 
     def __exit__(self, *_):
-        if self._file:
-            try:
-                self._file.close()
-            except Exception:
-                pass
         if self._sock:
             try:
                 self._sock.close()
@@ -75,11 +69,25 @@ class LineStream:
             self._ser.flush()
 
     def readline(self) -> bytes:
-        if self._file:
+        if self._sock:
+            nl = self._rx_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._rx_buf[: nl + 1])
+                del self._rx_buf[: nl + 1]
+                return line
             try:
-                return self._file.readline()
+                chunk = self._sock.recv(1024)
             except socket.timeout:
                 return b""
+            if not chunk:
+                return b""
+            self._rx_buf.extend(chunk)
+            nl = self._rx_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._rx_buf[: nl + 1])
+                del self._rx_buf[: nl + 1]
+                return line
+            return b""
         if self._ser:
             return self._ser.readline()
         return b""
