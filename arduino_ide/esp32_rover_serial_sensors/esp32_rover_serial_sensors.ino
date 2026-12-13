@@ -195,35 +195,48 @@ bool i2cReadRegBus(TwoWire &bus, uint8_t addr, uint8_t reg, uint8_t &out) {
     return true;
 }
 
-void recoverI2cBus(TwoWire &bus, int sdaPin, int sclPin, uint32_t freqHz) {
+bool i2cPinsIdle(int sdaPin, int sclPin) {
+    return digitalRead(sdaPin) == HIGH && digitalRead(sclPin) == HIGH;
+}
+
+bool recoverI2cBus(TwoWire &bus, int sdaPin, int sclPin, uint32_t freqHz) {
     bus.end();
+    // Open-drain safe recovery: never drive HIGH push-pull (avoids current dump into unpowered/shorted slaves)
     pinMode(sdaPin, INPUT_PULLUP);
-    pinMode(sclPin, OUTPUT);
-    digitalWrite(sclPin, HIGH);
+    pinMode(sclPin, INPUT_PULLUP);
     delayMicroseconds(10);
+
     // 9 clock pulses to release any slave holding SDA low
     for (int i = 0; i < 9; i++) {
+        pinMode(sclPin, OUTPUT);
         digitalWrite(sclPin, LOW);
         delayMicroseconds(10);
-        digitalWrite(sclPin, HIGH);
+        pinMode(sclPin, INPUT_PULLUP);
         delayMicroseconds(10);
     }
-    // Generate STOP condition
+
+    // Generate STOP condition (SDA low -> SCL high -> SDA high) using open-drain releases
     pinMode(sdaPin, OUTPUT);
     digitalWrite(sdaPin, LOW);
     delayMicroseconds(10);
-    digitalWrite(sclPin, HIGH);
+    pinMode(sclPin, INPUT_PULLUP);
     delayMicroseconds(10);
-    digitalWrite(sdaPin, HIGH);
+    pinMode(sdaPin, INPUT_PULLUP);
     delayMicroseconds(10);
+
+    bool idle = i2cPinsIdle(sdaPin, sclPin);
 
     bus.begin(sdaPin, sclPin);
     bus.setClock(freqHz);
     bus.setTimeOut(20);
+    return idle;
 }
 
 void initMagnetometer() {
     mag_type = MAG_NONE;
+    if (!i2cPinsIdle(PIN_I2C_SDA, PIN_I2C_SCL)) {
+        return;
+    }
     if (i2cPing(QMC5883L_ADDR)) {
         mag_type = MAG_QMC5883L;
         i2cWriteReg(QMC5883L_ADDR, 0x0B, 0x01);
@@ -247,11 +260,12 @@ void initMagnetometer() {
     }
 }
 
-void initSensors() {
-    initMagnetometer();
-
+void initImu() {
     imu_addr = 0;
     imu_who_am_i = 0;
+    if (!i2cPinsIdle(PIN_IMU_SDA, PIN_IMU_SCL)) {
+        return;
+    }
     uint8_t candidates[2] = { MPU6050_ADDR_PRIMARY, MPU6050_ADDR_ALT };
     for (int i = 0; i < 2; i++) {
         uint8_t a = candidates[i];
@@ -268,6 +282,11 @@ void initSensors() {
             break;
         }
     }
+}
+
+void initSensors() {
+    initMagnetometer();
+    initImu();
 }
 
 bool readImu() {
@@ -410,29 +429,40 @@ void broadcastLine(const char* buf, size_t len) {
 }
 
 void printI2cScan() {
-    static char scan_buf[320];
+    static char scan_buf[360];
+    int sda_hi = digitalRead(PIN_I2C_SDA);
+    int scl_hi = digitalRead(PIN_I2C_SCL);
+    bool i2c0_idle = (sda_hi == HIGH && scl_hi == HIGH);
+
     int pos = snprintf(scan_buf, sizeof(scan_buf), "{\"i2c_scan\":[");
-    bool first = true;
-    for (uint8_t addr = 1; addr < 127 && pos < (int)sizeof(scan_buf) - 64; addr++) {
-        if (i2cPingBus(Wire, addr)) {
-            pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "%s\"0x%02X\"", first ? "" : ",", addr);
-            first = false;
+    if (i2c0_idle) {
+        bool first = true;
+        for (uint8_t addr = 1; addr < 127 && pos < (int)sizeof(scan_buf) - 96; addr++) {
+            if (i2cPingBus(Wire, addr)) {
+                pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "%s\"0x%02X\"", first ? "" : ",", addr);
+                first = false;
+            }
         }
     }
     pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "],\"i2c1_imu_scan\":[");
-    bool first1 = true;
-    for (uint8_t addr = 1; addr < 127 && pos < (int)sizeof(scan_buf) - 48; addr++) {
-        if (i2cPingBus(Wire1, addr)) {
-            pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "%s\"0x%02X\"", first1 ? "" : ",", addr);
-            first1 = false;
+    if (i2cPinsIdle(PIN_IMU_SDA, PIN_IMU_SCL)) {
+        bool first1 = true;
+        for (uint8_t addr = 1; addr < 127 && pos < (int)sizeof(scan_buf) - 80; addr++) {
+            if (i2cPingBus(Wire1, addr)) {
+                pos += snprintf(scan_buf + pos, sizeof(scan_buf) - pos, "%s\"0x%02X\"", first1 ? "" : ",", addr);
+                first1 = false;
+            }
         }
     }
     pos += snprintf(
         scan_buf + pos,
         sizeof(scan_buf) - pos,
-        "],\"imu_addr\":\"0x%02X\",\"imu_who_am_i\":\"0x%02X\",\"wifi_ip\":\"%s\"}\n",
+        "],\"imu_addr\":\"0x%02X\",\"imu_who_am_i\":\"0x%02X\",\"d32_hi\":%d,\"d33_hi\":%d,\"i2c0_stuck\":%d,\"wifi_ip\":\"%s\"}\n",
         imu_addr,
         imu_who_am_i,
+        sda_hi,
+        scl_hi,
+        i2c0_idle ? 0 : 1,
         WiFi.softAPIP().toString().c_str()
     );
     if (pos > 0) {
@@ -440,7 +470,8 @@ void printI2cScan() {
     }
 }
 
-void dumpBusRegisters(const char* busName, TwoWire &bus) {
+void dumpBusRegisters(const char* busName, TwoWire &bus, int sdaPin, int sclPin) {
+    if (!i2cPinsIdle(sdaPin, sclPin)) return;
     static char reg_buf[440];
     for (uint8_t addr = 1; addr < 127; addr++) {
         if (!i2cPingBus(bus, addr)) continue;
@@ -486,8 +517,8 @@ void handleSerialCommand(String line) {
         recoverI2cBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
         initSensors();
         printI2cScan();
-        dumpBusRegisters("i2c0_d32_d33", Wire);
-        dumpBusRegisters("i2c1_d23_d22", Wire1);
+        dumpBusRegisters("i2c0_d32_d33", Wire, PIN_I2C_SDA, PIN_I2C_SCL);
+        dumpBusRegisters("i2c1_d23_d22", Wire1, PIN_IMU_SDA, PIN_IMU_SCL);
         return;
     }
     if (line.startsWith("MOTOR:FWD:")) {
@@ -597,11 +628,24 @@ void loop() {
     }
 
     // Periodic automatic magnetometer I2C bus recovery every 3 seconds when unhealthy/disconnected
+    // Never runs full 126-addr scan here so IMU telemetry stays 20 Hz even if I2C0 is stuck low.
     if ((mag_type == MAG_NONE || !telem.mag_ok) && (now - last_mag_recovery_ms >= MAG_RECOVERY_PERIOD_MS)) {
         last_mag_recovery_ms = now;
         ++mag_recovery_count;
-        recoverI2cBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
-        initMagnetometer();
+        if (recoverI2cBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ)) {
+            initMagnetometer();
+        } else {
+            mag_type = MAG_NONE;
+        }
+    }
+
+    // Periodic automatic IMU recovery on Wire1 if GY-521 slept or dropped out
+    static uint32_t last_imu_recovery_ms = 0;
+    if ((imu_addr == 0 || !telem.imu_ok) && (now - last_imu_recovery_ms >= MAG_RECOVERY_PERIOD_MS)) {
+        last_imu_recovery_ms = now;
+        if (recoverI2cBus(Wire1, PIN_IMU_SDA, PIN_IMU_SCL, 100000)) {
+            initImu();
+        }
     }
 
     if (now - last_telemetry_ms >= TELEMETRY_PERIOD_MS) {
