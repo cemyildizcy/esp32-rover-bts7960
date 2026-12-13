@@ -223,6 +223,8 @@ def main() -> None:
         k_bx = k_by = 0.0
 
         last_t = time.monotonic()
+        last_scan_t = last_t
+        i2c0_stuck: int | None = None
         pkt = 0
 
         try:
@@ -240,6 +242,8 @@ def main() -> None:
                     if "d32_hi" in d:
                         d32_hi = d.get("d32_hi")
                         d33_hi = d.get("d33_hi")
+                    if "i2c0_stuck" in d:
+                        i2c0_stuck = d.get("i2c0_stuck")
                     continue
                 if "cmd" not in d:
                     continue
@@ -288,6 +292,14 @@ def main() -> None:
                 heading = float(d.get("heading", 0.0))
                 mag_seq = int(d.get("mag_seq", 0))
 
+                # Pusula henüz algılanmadıysa kabloları denerken canlı D32/D33 ve I2C0 taraması yenile
+                if not mag_ok and (now - last_scan_t >= 1.5):
+                    last_scan_t = now
+                    try:
+                        stream.send(b"CMD:SCAN\n")
+                    except Exception:
+                        pass
+
                 # --- M8N GPS ---
                 gps_ok = bool(d.get("gps_ok"))
                 gps_bytes = int(d.get("gps_bytes", 0))
@@ -317,12 +329,25 @@ def main() -> None:
                     if r_scale > 1.5
                     else f"\033[0;36mR×{r_scale:4.1f}\033[0m"
                 )
-                pin_txt = f"D32={'HI' if d32_hi else 'LO'} D33={'HI' if d33_hi else 'LO'}" if d32_hi is not None else "D32/D33=?"
+
+                if d32_hi is None:
+                    d32_badge = "\033[0;37m?\033[0m"
+                    d33_badge = "\033[0;37m?\033[0m"
+                    bus_badge = "\033[0;37mBEKLENİYOR\033[0m"
+                else:
+                    d32_badge = "\033[1;32m1 (HIGH)\033[0m" if d32_hi else "\033[1;31m0 (LOW)\033[0m"
+                    d33_badge = "\033[1;32m1 (HIGH)\033[0m" if d33_hi else "\033[1;31m0 (LOW)\033[0m"
+                    if i2c0_stuck == 1 or (not d32_hi) or (not d33_hi):
+                        bus_badge = "\033[1;31mKİLİTLİ (STUCK LOW)\033[0m"
+                    elif i2c0_list:
+                        bus_badge = f"\033[1;32mCİHAZ BULUNDU: {i2c0_list}\033[0m"
+                    else:
+                        bus_badge = "\033[1;33mSERBEST — ADRES YOK\033[0m"
 
                 out = (
                     "\033[2J\033[H"
                     f"\033[1;36m=== EARENDİL ROVER — FİLTRELİ SENSÖR MONİTÖRÜ ({filter_label}) ===\033[0m\n"
-                    f"I2C0 (D32/D33): {i2c0_list} ({pin_txt}) | I2C1 (D23/D22): {i2c1_list}\n"
+                    f"I2C0 (D32/D33): {i2c0_list} | I2C1 (D23/D22): {i2c1_list}\n"
                     "════════════════════════════════════════════════════════════════════════\n"
                     f" [1] GY-521 IMU (D23/D22) : {imu_badge}  (WHO_AM_I={d.get('imu_who', '0x00')}) | {state_badge}\n"
                     f"     ROLL  : {roll_est:+7.2f}°  {bar(roll_est, 90.0)}\n"
@@ -336,6 +361,8 @@ def main() -> None:
                     f"     Gyro(LP) : gx={gx_dps:+6.1f}  gy={gy_dps:+6.1f}  gz={gz_dps:+6.1f} °/s\n"
                     "────────────────────────────────────────────────────────────────────────\n"
                     f" [2] M8N PUSULA (D32/D33) : {mag_badge}  (seq={mag_seq} | rec={mag_rec})\n"
+                    f"     Pinler: D32(SDA)={d32_badge}  |  D33(SCL)={d33_badge}\n"
+                    f"     Hat   : {bus_badge}\n"
                     f"     Yön   : \033[1;33m{heading:6.1f}°  {compass_cardinal(heading)}\033[0m   |  |B| = {field_ut:6.1f} µT\n"
                     f"     Eksen : mx={mx:+6.1f}  my={my:+6.1f}  mz={mz:+6.1f} µT\n"
                     "────────────────────────────────────────────────────────────────────────\n"
