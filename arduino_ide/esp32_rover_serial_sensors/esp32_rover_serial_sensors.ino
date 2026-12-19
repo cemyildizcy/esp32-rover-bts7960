@@ -7,11 +7,11 @@
  *   BTS7960 R_EN/L_EN  : 5V (veya 3.3V High)
  *   M8N GNSS module    : module TX -> ESP32 GPIO 16 (UART2 RX)
  *                        module RX <- ESP32 GPIO 17 (UART2 TX)
- *   External compass   : QMC5883L or HMC5883L on I2C0 (Wire)  SDA=32, SCL=33 (100 kHz)
- *   GY-521 (MPU6050)   : MPU6050 IMU         on I2C1 (Wire1) SDA=23, SCL=22 (100 kHz)
+ *   M8N #1 compass     : QMC5883L or HMC5883L on I2C0 (Wire)  SDA=32, SCL=33 (100 kHz)
+ *   M8N #2 + GY-521 IMU: QMC/HMC + MPU6050    on I2C1 (Wire1) SDA=21, SCL=19 (100 kHz)
  *
  * Protokol (115200 baud, esp_hardware_bridge.py ile %100 uyumlu):
- *   TX (20 Hz JSON): GNSS fix, compass in microtesla, GY-521 IMU (ax/ay/az m/s^2, gx/gy/gz rad/s).
+ *   TX (20 Hz JSON): GNSS fix, dual-compass fused microtesla/heading, GY-521 IMU (ax/ay/az, gx/gy/gz).
  *   RX Komutlar    : MOTOR:FWD:<0-255> | MOTOR:BACK:<0-255> | MOTOR:LEFT:<0-255> |
  *                    MOTOR:RIGHT:<0-255> | MOTOR:DIFF:<L>:<R> | MOTOR:STOP | CMD:SCAN
  */
@@ -39,8 +39,8 @@ String tcp_buf;
 
 #define PIN_I2C_SDA     32
 #define PIN_I2C_SCL     33
-#define PIN_IMU_SDA     23
-#define PIN_IMU_SCL     22
+#define PIN_IMU_SDA     21
+#define PIN_IMU_SCL     19
 #define I2C_FREQ_HZ     100000
 #define PIN_GNSS_RX     16
 #define PIN_GNSS_TX     17
@@ -92,6 +92,7 @@ enum MagType {
     MAG_IST8310  = 4
 };
 MagType mag_type = MAG_NONE;
+MagType mag2_type = MAG_NONE;
 uint8_t imu_addr = 0;
 uint8_t imu_who_am_i = 0;
 NmeaGnss gnss;
@@ -232,32 +233,40 @@ bool recoverI2cBus(TwoWire &bus, int sdaPin, int sclPin, uint32_t freqHz) {
     return idle;
 }
 
-void initMagnetometer() {
-    mag_type = MAG_NONE;
-    if (!i2cPinsIdle(PIN_I2C_SDA, PIN_I2C_SCL)) {
-        return;
+MagType initMagnetometerOnBus(TwoWire &bus, int sdaPin, int sclPin) {
+    if (!i2cPinsIdle(sdaPin, sclPin)) {
+        return MAG_NONE;
     }
-    if (i2cPing(QMC5883L_ADDR)) {
-        mag_type = MAG_QMC5883L;
-        i2cWriteReg(QMC5883L_ADDR, 0x0B, 0x01);
-        i2cWriteReg(QMC5883L_ADDR, 0x09, 0x1D);
-    } else if (i2cPing(QMC5883P_ADDR)) {
-        mag_type = MAG_QMC5883P;
-        i2cWriteReg(QMC5883P_ADDR, 0x0B, 0x08); // Set/Reset on, +/-8G
-        i2cWriteReg(QMC5883P_ADDR, 0x0A, 0xCF); // Continuous mode, 200Hz
-    } else if (i2cPing(HMC5883L_ADDR)) {
-        mag_type = MAG_HMC5883L;
-        i2cWriteReg(HMC5883L_ADDR, 0x00, 0x70);
-        i2cWriteReg(HMC5883L_ADDR, 0x01, 0x20);
-        i2cWriteReg(HMC5883L_ADDR, 0x02, 0x00);
-    } else if (i2cPing(IST8310_ADDR)) {
-        mag_type = MAG_IST8310;
-        i2cWriteReg(IST8310_ADDR, 0x0B, 0x08); // Reset
+    if (i2cPingBus(bus, QMC5883L_ADDR)) {
+        i2cWriteRegBus(bus, QMC5883L_ADDR, 0x0B, 0x01);
+        i2cWriteRegBus(bus, QMC5883L_ADDR, 0x09, 0x1D);
+        return MAG_QMC5883L;
+    }
+    if (i2cPingBus(bus, QMC5883P_ADDR)) {
+        i2cWriteRegBus(bus, QMC5883P_ADDR, 0x0B, 0x08); // Set/Reset on, +/-8G
+        i2cWriteRegBus(bus, QMC5883P_ADDR, 0x0A, 0xCF); // Continuous mode, 200Hz
+        return MAG_QMC5883P;
+    }
+    if (i2cPingBus(bus, HMC5883L_ADDR)) {
+        i2cWriteRegBus(bus, HMC5883L_ADDR, 0x00, 0x70);
+        i2cWriteRegBus(bus, HMC5883L_ADDR, 0x01, 0x20);
+        i2cWriteRegBus(bus, HMC5883L_ADDR, 0x02, 0x00);
+        return MAG_HMC5883L;
+    }
+    if (i2cPingBus(bus, IST8310_ADDR)) {
+        i2cWriteRegBus(bus, IST8310_ADDR, 0x0B, 0x08); // Reset
         delay(5);
-        i2cWriteReg(IST8310_ADDR, 0x41, 0x24); // Average 16x
-        i2cWriteReg(IST8310_ADDR, 0x42, 0xC0); // Pulse duration normal
-        i2cWriteReg(IST8310_ADDR, 0x0A, 0x01); // Trigger single measurement
+        i2cWriteRegBus(bus, IST8310_ADDR, 0x41, 0x24); // Average 16x
+        i2cWriteRegBus(bus, IST8310_ADDR, 0x42, 0xC0); // Pulse duration normal
+        i2cWriteRegBus(bus, IST8310_ADDR, 0x0A, 0x01); // Trigger single measurement
+        return MAG_IST8310;
     }
+    return MAG_NONE;
+}
+
+void initMagnetometer() {
+    mag_type = initMagnetometerOnBus(Wire, PIN_I2C_SDA, PIN_I2C_SCL);
+    mag2_type = initMagnetometerOnBus(Wire1, PIN_IMU_SDA, PIN_IMU_SCL);
 }
 
 void initImu() {
@@ -320,104 +329,125 @@ bool readImu() {
     return true;
 }
 
-bool readMagnetometer() {
+bool readMagnetometerOnBus(TwoWire &bus, MagType mtype, float &out_mx, float &out_my, float &out_mz) {
     uint8_t address, statusReg;
-    if (mag_type == MAG_QMC5883L) {
-        address=QMC5883L_ADDR; statusReg=0x06;
-    } else if (mag_type == MAG_QMC5883P) {
-        address=QMC5883P_ADDR; statusReg=0x09;
-    } else if (mag_type == MAG_HMC5883L) {
-        address=HMC5883L_ADDR; statusReg=0x09;
-    } else if (mag_type == MAG_IST8310) {
-        address=IST8310_ADDR; statusReg=0x02;
+    if (mtype == MAG_QMC5883L) {
+        address = QMC5883L_ADDR; statusReg = 0x06;
+    } else if (mtype == MAG_QMC5883P) {
+        address = QMC5883P_ADDR; statusReg = 0x09;
+    } else if (mtype == MAG_HMC5883L) {
+        address = HMC5883L_ADDR; statusReg = 0x09;
+    } else if (mtype == MAG_IST8310) {
+        address = IST8310_ADDR; statusReg = 0x02;
     } else return false;
 
-    Wire.beginTransmission(address); Wire.write(statusReg);
-    if (Wire.endTransmission(false)!=0 || Wire.requestFrom((int)address,1)!=1) return false;
-    uint8_t status=(uint8_t)Wire.read();
-    const bool locked=(mag_type==MAG_HMC5883L) && (status & 0x02);
-    // HMC LOCK can clear RDY; consume all six data bytes even in that state to unlock it.
-    if (mag_type==MAG_QMC5883L && !qmcSampleUsable(status)) return false;
-    if (mag_type==MAG_QMC5883P && !(status & 0x01)) return false;
-    if (mag_type==MAG_HMC5883L && !(status & 0x01) && !locked) return false;
-    if (mag_type==MAG_IST8310 && !(status & 0x01)) {
-        i2cWriteReg(IST8310_ADDR, 0x0A, 0x01); // re-trigger single measurement
+    bus.beginTransmission(address); bus.write(statusReg);
+    if (bus.endTransmission(false) != 0 || bus.requestFrom((int)address, 1) != 1) return false;
+    uint8_t status = (uint8_t)bus.read();
+    const bool locked = (mtype == MAG_HMC5883L) && (status & 0x02);
+    if (mtype == MAG_QMC5883L && !qmcSampleUsable(status)) return false;
+    if (mtype == MAG_QMC5883P && !(status & 0x01)) return false;
+    if (mtype == MAG_HMC5883L && !(status & 0x01) && !locked) return false;
+    if (mtype == MAG_IST8310 && !(status & 0x01)) {
+        i2cWriteRegBus(bus, IST8310_ADDR, 0x0A, 0x01);
         return false;
     }
-    bool hmcOverflow=false;
+    bool hmcOverflow = false;
+    float mx = 0.0f, my = 0.0f, mz = 0.0f;
 
-    if (mag_type == MAG_QMC5883L) {
-        Wire.beginTransmission(QMC5883L_ADDR);
-        Wire.write(0x00);
-        if (Wire.endTransmission(false) != 0) return false;
-        if (Wire.requestFrom((int)QMC5883L_ADDR, 6) != 6) return false;
-        uint8_t xlo=Wire.read(); uint8_t xhi=Wire.read();
-        uint8_t ylo=Wire.read(); uint8_t yhi=Wire.read();
-        uint8_t zlo=Wire.read(); uint8_t zhi=Wire.read();
-        int16_t rx=(int16_t)((uint16_t)xlo|((uint16_t)xhi<<8));
-        int16_t ry=(int16_t)((uint16_t)ylo|((uint16_t)yhi<<8));
-        int16_t rz=(int16_t)((uint16_t)zlo|((uint16_t)zhi<<8));
-        telem.mx = rx / 30.0f; // QMC5883L nominal 3000 LSB/G = 30 LSB/uT
-        telem.my = ry / 30.0f;
-        telem.mz = rz / 30.0f;
-    } else if (mag_type == MAG_QMC5883P) {
-        Wire.beginTransmission(QMC5883P_ADDR);
-        Wire.write(0x01);
-        if (Wire.endTransmission(false) != 0) return false;
-        if (Wire.requestFrom((int)QMC5883P_ADDR, 6) != 6) return false;
-        uint8_t xlo=Wire.read(); uint8_t xhi=Wire.read();
-        uint8_t ylo=Wire.read(); uint8_t yhi=Wire.read();
-        uint8_t zlo=Wire.read(); uint8_t zhi=Wire.read();
-        int16_t rx=(int16_t)((uint16_t)xlo|((uint16_t)xhi<<8));
-        int16_t ry=(int16_t)((uint16_t)ylo|((uint16_t)yhi<<8));
-        int16_t rz=(int16_t)((uint16_t)zlo|((uint16_t)zhi<<8));
-        telem.mx = rx / 30.0f; // QMC5883P +/-8G: 3000 LSB/G = 30 LSB/uT
-        telem.my = ry / 30.0f;
-        telem.mz = rz / 30.0f;
-    } else if (mag_type == MAG_HMC5883L) {
-        Wire.beginTransmission(HMC5883L_ADDR);
-        Wire.write(0x03);
-        if (Wire.endTransmission(false) != 0) return false;
-        if (Wire.requestFrom((int)HMC5883L_ADDR, 6) != 6) return false;
-        uint8_t xhi=Wire.read(); uint8_t xlo=Wire.read();
-        uint8_t zhi=Wire.read(); uint8_t zlo=Wire.read();
-        uint8_t yhi=Wire.read(); uint8_t ylo=Wire.read();
-        int16_t rx=(int16_t)(((uint16_t)xhi<<8)|xlo);
-        int16_t rz=(int16_t)(((uint16_t)zhi<<8)|zlo);
-        int16_t ry=(int16_t)(((uint16_t)yhi<<8)|ylo);
-        hmcOverflow=(rx==-4096 || ry==-4096 || rz==-4096);
-        telem.mx = rx / 10.9f;
-        telem.my = ry / 10.9f;
-        telem.mz = rz / 10.9f;
-    } else if (mag_type == MAG_IST8310) {
-        Wire.beginTransmission(IST8310_ADDR);
-        Wire.write(0x03);
-        if (Wire.endTransmission(false) != 0) return false;
-        if (Wire.requestFrom((int)IST8310_ADDR, 6) != 6) return false;
-        uint8_t xlo=Wire.read(); uint8_t xhi=Wire.read();
-        uint8_t ylo=Wire.read(); uint8_t yhi=Wire.read();
-        uint8_t zlo=Wire.read(); uint8_t zhi=Wire.read();
-        int16_t rx=(int16_t)((uint16_t)xlo|((uint16_t)xhi<<8));
-        int16_t ry=(int16_t)((uint16_t)ylo|((uint16_t)yhi<<8));
-        int16_t rz=(int16_t)((uint16_t)zlo|((uint16_t)zhi<<8));
-        telem.mx = rx * 0.3f; // IST8310: 0.3 uT/LSB
-        telem.my = ry * 0.3f;
-        telem.mz = rz * 0.3f;
-        i2cWriteReg(IST8310_ADDR, 0x0A, 0x01); // trigger next single measurement
+    if (mtype == MAG_QMC5883L) {
+        bus.beginTransmission(QMC5883L_ADDR);
+        bus.write(0x00);
+        if (bus.endTransmission(false) != 0) return false;
+        if (bus.requestFrom((int)QMC5883L_ADDR, 6) != 6) return false;
+        uint8_t xlo = bus.read(); uint8_t xhi = bus.read();
+        uint8_t ylo = bus.read(); uint8_t yhi = bus.read();
+        uint8_t zlo = bus.read(); uint8_t zhi = bus.read();
+        int16_t rx = (int16_t)((uint16_t)xlo | ((uint16_t)xhi << 8));
+        int16_t ry = (int16_t)((uint16_t)ylo | ((uint16_t)yhi << 8));
+        int16_t rz = (int16_t)((uint16_t)zlo | ((uint16_t)zhi << 8));
+        mx = rx / 30.0f; my = ry / 30.0f; mz = rz / 30.0f;
+    } else if (mtype == MAG_QMC5883P) {
+        bus.beginTransmission(QMC5883P_ADDR);
+        bus.write(0x01);
+        if (bus.endTransmission(false) != 0) return false;
+        if (bus.requestFrom((int)QMC5883P_ADDR, 6) != 6) return false;
+        uint8_t xlo = bus.read(); uint8_t xhi = bus.read();
+        uint8_t ylo = bus.read(); uint8_t yhi = bus.read();
+        uint8_t zlo = bus.read(); uint8_t zhi = bus.read();
+        int16_t rx = (int16_t)((uint16_t)xlo | ((uint16_t)xhi << 8));
+        int16_t ry = (int16_t)((uint16_t)ylo | ((uint16_t)yhi << 8));
+        int16_t rz = (int16_t)((uint16_t)zlo | ((uint16_t)zhi << 8));
+        mx = rx / 30.0f; my = ry / 30.0f; mz = rz / 30.0f;
+    } else if (mtype == MAG_HMC5883L) {
+        bus.beginTransmission(HMC5883L_ADDR);
+        bus.write(0x03);
+        if (bus.endTransmission(false) != 0) return false;
+        if (bus.requestFrom((int)HMC5883L_ADDR, 6) != 6) return false;
+        uint8_t xhi = bus.read(); uint8_t xlo = bus.read();
+        uint8_t zhi = bus.read(); uint8_t zlo = bus.read();
+        uint8_t yhi = bus.read(); uint8_t ylo = bus.read();
+        int16_t rx = (int16_t)(((uint16_t)xhi << 8) | xlo);
+        int16_t rz = (int16_t)(((uint16_t)zhi << 8) | zlo);
+        int16_t ry = (int16_t)(((uint16_t)yhi << 8) | ylo);
+        hmcOverflow = (rx == -4096 || ry == -4096 || rz == -4096);
+        mx = rx / 10.9f; my = ry / 10.9f; mz = rz / 10.9f;
+    } else if (mtype == MAG_IST8310) {
+        bus.beginTransmission(IST8310_ADDR);
+        bus.write(0x03);
+        if (bus.endTransmission(false) != 0) return false;
+        if (bus.requestFrom((int)IST8310_ADDR, 6) != 6) return false;
+        uint8_t xlo = bus.read(); uint8_t xhi = bus.read();
+        uint8_t ylo = bus.read(); uint8_t yhi = bus.read();
+        uint8_t zlo = bus.read(); uint8_t zhi = bus.read();
+        int16_t rx = (int16_t)((uint16_t)xlo | ((uint16_t)xhi << 8));
+        int16_t ry = (int16_t)((uint16_t)ylo | ((uint16_t)yhi << 8));
+        int16_t rz = (int16_t)((uint16_t)zlo | ((uint16_t)zhi << 8));
+        mx = rx * 0.3f; my = ry * 0.3f; mz = rz * 0.3f;
+        i2cWriteRegBus(bus, IST8310_ADDR, 0x0A, 0x01);
     }
 
-    // Reading HMC's six bytes releases LOCK; raw -4096 and QMC OVL are invalid samples.
     if (locked || hmcOverflow) return false;
-    telem.mx=(telem.mx-MAG_OFFSET_X_UT)*MAG_SCALE_X;
-    telem.my=(telem.my-MAG_OFFSET_Y_UT)*MAG_SCALE_Y;
-    telem.mz=(telem.mz-MAG_OFFSET_Z_UT)*MAG_SCALE_Z;
-    if (!isfinite(telem.mx) || !isfinite(telem.my) || !isfinite(telem.mz) ||
-        (telem.mx==0.0f && telem.my==0.0f)) return false;
-    float hdg = atan2f(telem.my, telem.mx) * (180.0f / PI) + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG;
-    hdg=fmodf(hdg,360.0f);
-    if (hdg<0.0f) hdg+=360.0f;
-    telem.heading = hdg;
-    mag_received_ms=millis(); ++mag_sequence; mag_sample_seen=true;
+    mx = (mx - MAG_OFFSET_X_UT) * MAG_SCALE_X;
+    my = (my - MAG_OFFSET_Y_UT) * MAG_SCALE_Y;
+    mz = (mz - MAG_OFFSET_Z_UT) * MAG_SCALE_Z;
+    if (!isfinite(mx) || !isfinite(my) || !isfinite(mz) || (mx == 0.0f && my == 0.0f)) return false;
+    out_mx = mx; out_my = my; out_mz = mz;
+    return true;
+}
+
+bool readMagnetometer() {
+    float mx1 = 0.0f, my1 = 0.0f, mz1 = 0.0f;
+    float mx2 = 0.0f, my2 = 0.0f, mz2 = 0.0f;
+    bool ok1 = readMagnetometerOnBus(Wire, mag_type, mx1, my1, mz1);
+    bool ok2 = readMagnetometerOnBus(Wire1, mag2_type, mx2, my2, mz2);
+    if (!ok1 && !ok2) return false;
+
+    if (ok1 && ok2) {
+        // Dual-compass unit-vector heading fusion (minimizes single-sensor noise/jitter)
+        float n1 = hypotf(mx1, my1);
+        float n2 = hypotf(mx2, my2);
+        float vx = (n1 > 1e-3f ? mx1 / n1 : 0.0f) + (n2 > 1e-3f ? mx2 / n2 : 0.0f);
+        float vy = (n1 > 1e-3f ? my1 / n1 : 0.0f) + (n2 > 1e-3f ? my2 / n2 : 0.0f);
+        telem.mx = 0.5f * (mx1 + mx2);
+        telem.my = 0.5f * (my1 + my2);
+        telem.mz = 0.5f * (mz1 + mz2);
+        float hdg = atan2f(vy, vx) * (180.0f / PI) + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG;
+        hdg = fmodf(hdg, 360.0f);
+        if (hdg < 0.0f) hdg += 360.0f;
+        telem.heading = hdg;
+    } else {
+        telem.mx = ok1 ? mx1 : mx2;
+        telem.my = ok1 ? my1 : my2;
+        telem.mz = ok1 ? mz1 : mz2;
+        float hdg = atan2f(telem.my, telem.mx) * (180.0f / PI) + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG;
+        hdg = fmodf(hdg, 360.0f);
+        if (hdg < 0.0f) hdg += 360.0f;
+        telem.heading = hdg;
+    }
+    mag_received_ms = millis();
+    ++mag_sequence;
+    mag_sample_seen = true;
     return true;
 }
 
