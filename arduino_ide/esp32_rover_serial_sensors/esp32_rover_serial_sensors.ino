@@ -59,7 +59,20 @@ const bool COMPASS_CALIBRATED = false;
 const float MAG_OFFSET_X_UT = 0.0f, MAG_OFFSET_Y_UT = 0.0f, MAG_OFFSET_Z_UT = 0.0f;
 const float MAG_SCALE_X = 1.0f, MAG_SCALE_Y = 1.0f, MAG_SCALE_Z = 1.0f;
 const float COMPASS_MOUNTING_OFFSET_DEG = 0.0f;
+const float MAG1_MOUNT_OFFSET_DEG = 0.0f;
+const float MAG2_MOUNT_OFFSET_DEG = 0.0f;
 const float MAGNETIC_DECLINATION_DEG = 0.0f;
+// Rover geometry: width=25.5 cm, M8N#1 & M8N#2 placed 5.5 cm from left/right edges (baseline=14.5 cm)
+const float ROVER_WIDTH_CM = 25.5f;
+const float M8N_EDGE_OFFSET_CM = 5.5f;
+const float M8N_BASELINE_CM = 14.5f;
+// Nominal local geomagnetic field magnitude (Eskisehir ~47 uT) for interference weighting
+const float EARTH_FIELD_NOMINAL_UT = 47.0f;
+
+// Rear of the chassis is used as the new FRONT:
+// - Forward/backward direction is inverted
+// - Physical left and right motor channels are swapped
+const bool DRIVE_REVERSED_CHASSIS = true;
 
 #define PWM_FREQ        20000
 #define PWM_RES         10
@@ -104,8 +117,10 @@ bool imu_sample_seen = false;
 
 struct Telemetry {
     bool mag_ok = false;
+    uint8_t mag_cnt = 0;
     float mx = 0.0f, my = 0.0f, mz = 0.0f;
     float heading = 0.0f;
+    float h1 = 0.0f, h2 = 0.0f, mag_diff = 0.0f;
     bool imu_ok = false;
     float ax = 0.0f, ay = 0.0f, az = 0.0f;
     float gx = 0.0f, gy = 0.0f, gz = 0.0f;
@@ -144,23 +159,28 @@ void setWheelPwm(int left_pwm, int right_pwm) {
     left_pwm  = constrain(left_pwm, -255, 255);
     right_pwm = constrain(right_pwm, -255, 255);
 
-    if (left_pwm > 0) {
-        writePwm(PIN_LEFT_RPWM, CH_LEFT_RPWM, (uint32_t)((left_pwm / 255.0f) * PWM_MAX_DUTY));
+    // When rear is used as front, swap left/right channels and invert sign:
+    // new FWD (+p,+p) -> (-p,-p); new LEFT (-p,+p) -> (-p,+p) CCW; new RIGHT (+p,-p) -> (+p,-p) CW
+    const int phys_left  = DRIVE_REVERSED_CHASSIS ? -right_pwm : left_pwm;
+    const int phys_right = DRIVE_REVERSED_CHASSIS ? -left_pwm  : right_pwm;
+
+    if (phys_left > 0) {
+        writePwm(PIN_LEFT_RPWM, CH_LEFT_RPWM, (uint32_t)((phys_left / 255.0f) * PWM_MAX_DUTY));
         writePwm(PIN_LEFT_LPWM, CH_LEFT_LPWM, 0);
-    } else if (left_pwm < 0) {
+    } else if (phys_left < 0) {
         writePwm(PIN_LEFT_RPWM, CH_LEFT_RPWM, 0);
-        writePwm(PIN_LEFT_LPWM, CH_LEFT_LPWM, (uint32_t)((-left_pwm / 255.0f) * PWM_MAX_DUTY));
+        writePwm(PIN_LEFT_LPWM, CH_LEFT_LPWM, (uint32_t)((-phys_left / 255.0f) * PWM_MAX_DUTY));
     } else {
         writePwm(PIN_LEFT_RPWM, CH_LEFT_RPWM, 0);
         writePwm(PIN_LEFT_LPWM, CH_LEFT_LPWM, 0);
     }
 
-    if (right_pwm > 0) {
-        writePwm(PIN_RIGHT_RPWM, CH_RIGHT_RPWM, (uint32_t)((right_pwm / 255.0f) * PWM_MAX_DUTY));
+    if (phys_right > 0) {
+        writePwm(PIN_RIGHT_RPWM, CH_RIGHT_RPWM, (uint32_t)((phys_right / 255.0f) * PWM_MAX_DUTY));
         writePwm(PIN_RIGHT_LPWM, CH_RIGHT_LPWM, 0);
-    } else if (right_pwm < 0) {
+    } else if (phys_right < 0) {
         writePwm(PIN_RIGHT_RPWM, CH_RIGHT_RPWM, 0);
-        writePwm(PIN_RIGHT_LPWM, CH_RIGHT_LPWM, (uint32_t)((-right_pwm / 255.0f) * PWM_MAX_DUTY));
+        writePwm(PIN_RIGHT_LPWM, CH_RIGHT_LPWM, (uint32_t)((-phys_right / 255.0f) * PWM_MAX_DUTY));
     } else {
         writePwm(PIN_RIGHT_RPWM, CH_RIGHT_RPWM, 0);
         writePwm(PIN_RIGHT_LPWM, CH_RIGHT_LPWM, 0);
@@ -416,34 +436,68 @@ bool readMagnetometerOnBus(TwoWire &bus, MagType mtype, float &out_mx, float &ou
     return true;
 }
 
+float normalizeDeg360(float deg) {
+    deg = fmodf(deg, 360.0f);
+    if (deg < 0.0f) deg += 360.0f;
+    return deg;
+}
+
+float shortestAngleDiffDeg(float a, float b) {
+    float d = fmodf(a - b + 540.0f, 360.0f) - 180.0f;
+    return fabsf(d);
+}
+
 bool readMagnetometer() {
     float mx1 = 0.0f, my1 = 0.0f, mz1 = 0.0f;
     float mx2 = 0.0f, my2 = 0.0f, mz2 = 0.0f;
     bool ok1 = readMagnetometerOnBus(Wire, mag_type, mx1, my1, mz1);
     bool ok2 = readMagnetometerOnBus(Wire1, mag2_type, mx2, my2, mz2);
-    if (!ok1 && !ok2) return false;
+    if (!ok1 && !ok2) {
+        telem.mag_cnt = 0;
+        return false;
+    }
 
+    const float deg2rad = PI / 180.0f;
     if (ok1 && ok2) {
-        // Dual-compass unit-vector heading fusion (minimizes single-sensor noise/jitter)
-        float n1 = hypotf(mx1, my1);
-        float n2 = hypotf(mx2, my2);
-        float vx = (n1 > 1e-3f ? mx1 / n1 : 0.0f) + (n2 > 1e-3f ? mx2 / n2 : 0.0f);
-        float vy = (n1 > 1e-3f ? my1 / n1 : 0.0f) + (n2 > 1e-3f ? my2 / n2 : 0.0f);
-        telem.mx = 0.5f * (mx1 + mx2);
-        telem.my = 0.5f * (my1 + my2);
-        telem.mz = 0.5f * (mz1 + mz2);
-        float hdg = atan2f(vy, vx) * (180.0f / PI) + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG;
-        hdg = fmodf(hdg, 360.0f);
-        if (hdg < 0.0f) hdg += 360.0f;
-        telem.heading = hdg;
+        // Symmetric dual-M8N synthesis (25.5cm chassis, 5.5cm from left/right edges, 14.5cm baseline):
+        // Weight each sensor by how close its total magnetic field |B| is to Earth's nominal (~47 uT)
+        // so localized motor/EMI disturbance on one side is automatically down-weighted.
+        float h1 = normalizeDeg360(atan2f(my1, mx1) * (180.0f / PI) + MAG1_MOUNT_OFFSET_DEG + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG);
+        float h2 = normalizeDeg360(atan2f(my2, mx2) * (180.0f / PI) + MAG2_MOUNT_OFFSET_DEG + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG);
+
+        float b1 = sqrtf(mx1 * mx1 + my1 * my1 + mz1 * mz1);
+        float b2 = sqrtf(mx2 * mx2 + my2 * my2 + mz2 * mz2);
+        float e1 = fabsf(b1 - EARTH_FIELD_NOMINAL_UT) / EARTH_FIELD_NOMINAL_UT;
+        float e2 = fabsf(b2 - EARTH_FIELD_NOMINAL_UT) / EARTH_FIELD_NOMINAL_UT;
+        float w1 = 1.0f / (1.0f + 4.0f * e1 * e1);
+        float w2 = 1.0f / (1.0f + 4.0f * e2 * e2);
+        float wsum = w1 + w2;
+        if (wsum < 1e-6f) { w1 = 0.5f; w2 = 0.5f; wsum = 1.0f; }
+        w1 /= wsum;
+        w2 /= wsum;
+
+        float vx = w1 * cosf(h1 * deg2rad) + w2 * cosf(h2 * deg2rad);
+        float vy = w1 * sinf(h1 * deg2rad) + w2 * sinf(h2 * deg2rad);
+
+        telem.mag_cnt = 2;
+        telem.h1 = h1;
+        telem.h2 = h2;
+        telem.mag_diff = shortestAngleDiffDeg(h1, h2);
+        telem.mx = w1 * mx1 + w2 * mx2;
+        telem.my = w1 * my1 + w2 * my2;
+        telem.mz = w1 * mz1 + w2 * mz2;
+        telem.heading = normalizeDeg360(atan2f(vy, vx) * (180.0f / PI));
     } else {
+        telem.mag_cnt = 1;
         telem.mx = ok1 ? mx1 : mx2;
         telem.my = ok1 ? my1 : my2;
         telem.mz = ok1 ? mz1 : mz2;
-        float hdg = atan2f(telem.my, telem.mx) * (180.0f / PI) + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG;
-        hdg = fmodf(hdg, 360.0f);
-        if (hdg < 0.0f) hdg += 360.0f;
+        float offset_deg = ok1 ? MAG1_MOUNT_OFFSET_DEG : MAG2_MOUNT_OFFSET_DEG;
+        float hdg = normalizeDeg360(atan2f(telem.my, telem.mx) * (180.0f / PI) + offset_deg + COMPASS_MOUNTING_OFFSET_DEG + MAGNETIC_DECLINATION_DEG);
         telem.heading = hdg;
+        telem.h1 = ok1 ? hdg : 0.0f;
+        telem.h2 = ok2 ? hdg : 0.0f;
+        telem.mag_diff = 0.0f;
     }
     mag_received_ms = millis();
     ++mag_sequence;
@@ -689,19 +743,21 @@ void loop() {
         bool gps_ok=gnss.fresh(now_ms,GNSS_MAX_AGE_MS);
         uint32_t gps_age=fix.sequence ? (uint32_t)(now_ms-fix.received_ms) : UINT32_MAX;
         uint32_t mag_age=mag_sample_seen ? (uint32_t)(now_ms-mag_received_ms) : UINT32_MAX;
-        const char* mag_name = (mag_type == MAG_QMC5883L) ? "QMC5883L"
-                             : (mag_type == MAG_QMC5883P) ? "QMC5883P"
-                             : (mag_type == MAG_HMC5883L) ? "HMC5883L"
-                             : (mag_type == MAG_IST8310)  ? "IST8310" : "NONE";
-        static char json_buf[512];
+        MagType active_mag = (mag_type != MAG_NONE) ? mag_type : mag2_type;
+        const char* mag_name = (active_mag == MAG_QMC5883L) ? "QMC5883L"
+                             : (active_mag == MAG_QMC5883P) ? "QMC5883P"
+                             : (active_mag == MAG_HMC5883L) ? "HMC5883L"
+                             : (active_mag == MAG_IST8310)  ? "IST8310" : "NONE";
+        static char json_buf[576];
         int n = snprintf(
             json_buf, sizeof(json_buf),
             "{\"imu\":%d,\"imu_who\":\"0x%02X\",\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f,"
             "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
             "\"gps_ok\":%d,\"gps_bytes\":%lu,\"fix_quality\":%u,\"sats\":%u,\"hdop\":%.2f,"
             "\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,\"gps_age_ms\":%lu,\"gps_seq\":%lu,"
-            "\"mag\":\"%s\",\"mag_ok\":%d,\"mag_rec\":%lu,\"mag_age_ms\":%lu,\"mag_seq\":%lu,"
+            "\"mag\":\"%s\",\"mag_ok\":%d,\"mag_cnt\":%u,\"mag_rec\":%lu,\"mag_age_ms\":%lu,\"mag_seq\":%lu,"
             "\"mx\":%.2f,\"my\":%.2f,\"mz\":%.2f,\"mag_unit\":\"uT\",\"heading\":%.1f,"
+            "\"h1\":%.1f,\"h2\":%.1f,\"mag_diff\":%.1f,"
             "\"compass_calibrated\":%d,\"cmd\":\"%s\"}\n",
             telem.imu_ok?1:0, imu_who_am_i,
             telem.imu_ok?telem.ax:0.0f, telem.imu_ok?telem.ay:0.0f, telem.imu_ok?telem.az:0.0f,
@@ -709,9 +765,12 @@ void loop() {
             gps_ok?1:0, (unsigned long)gps_raw_bytes, gps_ok?fix.quality:0, gps_ok?fix.satellites:0, gps_ok?fix.hdop:0.0f,
             gps_ok?fix.latitude:0.0, gps_ok?fix.longitude:0.0, gps_ok?fix.altitude_m:0.0f,
             (unsigned long)gps_age,(unsigned long)fix.sequence, mag_name, telem.mag_ok?1:0,
+            (unsigned)telem.mag_cnt,
             (unsigned long)mag_recovery_count, (unsigned long)mag_age,(unsigned long)mag_sequence,
             telem.mag_ok?telem.mx:0.0f, telem.mag_ok?telem.my:0.0f, telem.mag_ok?telem.mz:0.0f,
-            telem.mag_ok?telem.heading:0.0f,COMPASS_CALIBRATED?1:0,
+            telem.mag_ok?telem.heading:0.0f,
+            telem.mag_ok?telem.h1:0.0f, telem.mag_ok?telem.h2:0.0f, telem.mag_ok?telem.mag_diff:0.0f,
+            COMPASS_CALIBRATED?1:0,
             last_cmd_label.c_str()
         );
         if (n > 0) {
